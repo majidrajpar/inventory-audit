@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+
+# Generated workpapers. Source fixtures stay in the tree.
+fixtures/*-20*.xlsx
+fixtures/forensic-workpaper.xlsx
+fixtures/clean-workpaper.xlsx
+fixtures/hypotheses/*-out.xlsx
+fixtures/hypotheses/h42/again.xlsx
+hypothesis-results.md

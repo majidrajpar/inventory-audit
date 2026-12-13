@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inventory-audit"
+version = "0.1.0"
+description = "Local inventory audit of Excel stock and movement sheets, with a column map and a fileable workpaper."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "Majid Mumtaz", email = "majidrajpar@gmail.com" }]
+keywords = ["audit", "inventory", "excel", "internal-audit"]
+dependencies = ["openpyxl>=3.1"]
+
+[project.scripts]
+inventory-audit = "inventory_audit:main"
+
+[project.urls]
+Homepage = "https://github.com/majidrajpar/inventory-audit"
+
+[tool.setuptools]
+py-modules = ["inventory_audit", "server"]

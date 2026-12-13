@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Inventory column map</title>
+  <style>
+    :root { color-scheme: light; }
+    body { margin: 0; font: 16px/1.45 system-ui, sans-serif; color: #1a1a1a; background: #f6f5f2; }
+    main { max-width: 960px; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+    h1 { font-size: 1.5rem; margin: 0 0 0.35rem; }
+    p { margin: 0 0 1rem; }
+    form, .sheet { background: #fff; border: 1px solid #d9d4cb; border-radius: 8px; padding: 1rem; margin-block-end: 1rem; }
+    .field { display: flex; flex-direction: column; align-items: flex-start; gap: 0.25rem; margin-block-end: 1rem; }
+    fieldset { border: 1px solid #d9d4cb; border-radius: 6px; margin: 0 0 1rem; padding: 0.75rem; }
+    legend { padding: 0 0.25rem; }
+    label { font-weight: 600; }
+    .hint { color: #444; font-weight: 400; }
+    input, select, button { font: inherit; }
+    input[type="file"], input[type="number"], select { width: min(100%, 28rem); }
+    select { max-width: 100%; }
+    button { background: #1f3a5f; color: #fff; border: 0; border-radius: 6px; padding: 0.45rem 0.8rem; }
+    button[type="button"] { background: #fff; color: #1f3a5f; border: 1px solid #1f3a5f; }
+    button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #0b57d0; outline-offset: 2px; }
+    .roles { display: flex; flex-wrap: wrap; gap: 0.75rem 1rem; }
+    .roles label { font-weight: 400; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0.75rem; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { border-bottom: 1px solid #e4dfd6; text-align: left; padding: 0.3rem 0.4rem; vertical-align: top; }
+    .preview { overflow: auto; max-height: 12rem; border: 1px solid #e4dfd6; }
+    #status { min-height: 1.4rem; }
+    .error { color: #8a1f1f; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="page-title">Inventory column map</h1>
+    <p>Upload the workbooks. For each sheet, choose the header row and point each column at the field it is. The audit uses that map. It does not rename a column from the alias list once you have mapped the sheet.</p>
+
+    <form id="upload-form" action="/api/run" method="POST" aria-labelledby="page-title">
+      <div class="field">
+        <label for="files">Workbooks</label>
+        <input id="files" name="files" type="file" accept=".xlsx,.xlsm,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" multiple required>
+        <span class="hint">.xlsx and .xlsm. The file stays on this computer.</span>
+      </div>
+      <button type="button" id="read-columns">Read columns</button>
+      <p id="status" aria-live="polite"></p>
+      <p id="form-error" class="error" role="alert"></p>
+      <div id="sheets"></div>
+      <button type="submit" id="run-audit" hidden>Run audit</button>
+    </form>
+
+    <section id="result" hidden aria-labelledby="result-title">
+      <h2 id="result-title">Run</h2>
+      <p><a id="download" href="">Download the workpaper</a></p>
+      <p class="hint">On the Flags sheet, set Disposition for each row. The cover counts update in Excel. The script does not turn a flag into a finding.</p>
+      <div class="preview"><table id="summary"></table></div>
+      <h3>Sheets left out</h3>
+      <div class="preview"><table id="other-table"></table></div>
+      <h3>Flags shown here</h3>
+      <p class="hint">The workpaper holds the full flag list. This table stops at 40 rows.</p>
+      <div class="preview"><table id="flag-table"></table></div>
+    </section>
+  </main>
+  <script>
+    const STOCK = [
+      ["item", "Item", true],
+      ["location", "Location", true],
+      ["quantity", "Quantity on hand", true],
+      ["as_of", "As-of date", true],
+      ["unit_cost", "Unit cost", false],
+      ["value", "Value", false]
+    ];
+    const MOVE = [
+      ["item", "Item", true],
+      ["location", "Location", true],
+      ["date", "Date", true],
+      ["movement_type", "Movement type", true],
+      ["quantity_in", "Quantity in", true],
+      ["quantity_out", "Quantity out", true]
+    ];
+    const statusNode = document.querySelector("#status");
+    const errorNode = document.querySelector("#form-error");
+    const sheetsNode = document.querySelector("#sheets");
+    const runButton = document.querySelector("#run-audit");
+    let preview = null;
+
+    function setStatus(text) { statusNode.textContent = text; }
+    function setError(text) { errorNode.textContent = text; }
+
+    function fieldsFor(kind) { return kind === "movements" ? MOVE : STOCK; }
+
+    function headerCells(sheet, headerRow) {
+      const row = sheet.rows[headerRow - 1] || [];
+      return row.map((text, index) => ({ index, text: text || "Column " + (index + 1) }));
+    }
+
+    function columnSelect(id, cells, selected) {
+      const select = document.createElement("select");
+      select.id = id;
+      select.name = id;
+      const empty = document.createElement("option");
+      empty.value = "";
+      empty.textContent = "Not mapped";
+      select.append(empty);
+      cells.forEach((cell) => {
+        const option = document.createElement("option");
+        option.value = String(cell.index);
+        option.textContent = cell.text;
+        if (String(selected) === String(cell.index)) option.selected = true;
+        select.append(option);
+      });
+      return select;
+    }
+
+    function renderSheet(fileName, sheet, fileIndex, sheetIndex) {
+      const box = document.createElement("fieldset");
+      const legend = document.createElement("legend");
+      legend.textContent = fileName + " — " + sheet.name;
+      box.append(legend);
+
+      const roleName = "role-" + fileIndex + "-" + sheetIndex;
+      const roles = document.createElement("div");
+      roles.className = "roles";
+      [["stock", "Stock on hand"], ["movements", "Movements"], ["ignore", "Leave this sheet out"]].forEach(([value, labelText]) => {
+        const id = roleName + "-" + value;
+        const input = document.createElement("input");
+        input.type = "radio";
+        input.name = roleName;
+        input.id = id;
+        input.value = value;
+        input.checked = (sheet.suggested_kind || "ignore") === value;
+        const label = document.createElement("label");
+        label.htmlFor = id;
+        label.append(input, document.createTextNode(" " + labelText));
+        roles.append(label);
+      });
+      box.append(roles);
+
+      const rowField = document.createElement("div");
+      rowField.className = "field";
+      const rowLabel = document.createElement("label");
+      const rowId = "header-" + fileIndex + "-" + sheetIndex;
+      rowLabel.htmlFor = rowId;
+      rowLabel.textContent = "Header row";
+      const rowInput = document.createElement("input");
+      rowInput.type = "number";
+      rowInput.id = rowId;
+      rowInput.min = "1";
+      rowInput.max = String(Math.max(sheet.rows.length, 1));
+      rowInput.value = String(sheet.suggested_header_row || 1);
+      rowField.append(rowLabel, rowInput);
+      box.append(rowField);
+
+      const grid = document.createElement("div");
+      grid.className = "grid";
+      box.append(grid);
+
+      function paintColumns() {
+        const kind = box.querySelector("input[name='" + roleName + "']:checked").value;
+        grid.replaceChildren();
+        if (kind === "ignore") return;
+        const cells = headerCells(sheet, Number(rowInput.value));
+        fieldsFor(kind).forEach(([field, labelText, required]) => {
+          const wrap = document.createElement("div");
+          wrap.className = "field";
+          const id = "col-" + fileIndex + "-" + sheetIndex + "-" + field;
+          const label = document.createElement("label");
+          label.htmlFor = id;
+          label.textContent = required ? labelText + " *" : labelText;
+          const selected = (sheet.suggested_columns || {})[field];
+          const select = columnSelect(id, cells, selected);
+          select.dataset.field = field;
+          select.dataset.required = required ? "yes" : "no";
+          if (required) select.required = true;
+          wrap.append(label, select);
+          grid.append(wrap);
+        });
+      }
+      roles.addEventListener("change", paintColumns);
+      rowInput.addEventListener("change", paintColumns);
+      paintColumns();
+
+      const sample = document.createElement("div");
+      sample.className = "preview";
+      const table = document.createElement("table");
+      sheet.rows.slice(0, 6).forEach((row, index) => {
+        const tr = document.createElement("tr");
+        const lead = document.createElement(index === 0 ? "th" : "td");
+        lead.textContent = String(index + 1);
+        tr.append(lead);
+        row.forEach((value) => {
+          const cell = document.createElement(index === 0 ? "th" : "td");
+          cell.textContent = value;
+          tr.append(cell);
+        });
+        table.append(tr);
+      });
+      sample.append(table);
+      box.append(sample);
+      return box;
+    }
+
+    function renderPreview(payload) {
+      preview = payload;
+      sheetsNode.replaceChildren();
+      payload.files.forEach((file, fileIndex) => {
+        file.sheets.forEach((sheet, sheetIndex) => {
+          sheetsNode.append(renderSheet(file.name, sheet, fileIndex, sheetIndex));
+        });
+      });
+      runButton.hidden = payload.files.length === 0;
+    }
+
+    function collectMap() {
+      const mapping = {};
+      preview.files.forEach((file, fileIndex) => {
+        mapping[file.name] = {};
+        file.sheets.forEach((sheet, sheetIndex) => {
+          const role = document.querySelector("input[name='role-" + fileIndex + "-" + sheetIndex + "']:checked").value;
+          const headerRow = Number(document.querySelector("#header-" + fileIndex + "-" + sheetIndex).value);
+          const columns = {};
+          document.querySelectorAll("#sheets [data-field]").forEach((select) => {
+            if (!select.id.startsWith("col-" + fileIndex + "-" + sheetIndex + "-")) return;
+            if (select.value !== "") columns[select.dataset.field] = Number(select.value);
+          });
+          mapping[file.name][sheet.name] = { kind: role, header_row: headerRow, columns };
+        });
+      });
+      return mapping;
+    }
+
+    function missingRequired() {
+      const gaps = [];
+      document.querySelectorAll("#sheets select[data-required='yes']").forEach((select) => {
+        if (!select.value) {
+          const label = document.querySelector("label[for='" + select.id + "']");
+          gaps.push(label ? label.textContent.replace(" *", "") : select.dataset.field);
+        }
+      });
+      return gaps;
+    }
+
+    async function postFiles(url, withMap) {
+      const input = document.querySelector("#files");
+      const data = new FormData();
+      for (const file of input.files) data.append("files", file, file.name);
+      if (withMap) data.append("map", JSON.stringify(collectMap()));
+      const response = await fetch(url, { method: "POST", body: data });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || "The request failed.");
+      return payload;
+    }
+
+    document.querySelector("#read-columns").addEventListener("click", async () => {
+      setError("");
+      const input = document.querySelector("#files");
+      if (!input.files.length) {
+        setError("Choose at least one workbook.");
+        return;
+      }
+      setStatus("Reading columns.");
+      try {
+        renderPreview(await postFiles("/api/preview", false));
+        setStatus("Set the header row and the column for each field, then run the audit.");
+      } catch (error) {
+        setStatus("");
+        setError(error.message);
+      }
+    });
+
+    document.querySelector("#upload-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      setError("");
+      if (!preview) {
+        setError("Read the columns before running the audit.");
+        return;
+      }
+      const gaps = missingRequired();
+      if (gaps.length) {
+        setError("Map the required fields: " + gaps.join(", ") + ".");
+        return;
+      }
+      setStatus("Running the audit.");
+      try {
+        const payload = await postFiles("/api/run", true);
+        const bytes = Uint8Array.from(atob(payload.workbook_base64), (char) => char.charCodeAt(0));
+        const url = URL.createObjectURL(new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+        const link = document.querySelector("#download");
+        link.href = url;
+        link.download = payload.filename;
+        const summary = document.querySelector("#summary");
+        summary.replaceChildren();
+        const head = document.createElement("tr");
+        ["Population", "Received", "Not run", "Tested", "Flagged", "Rate"].forEach((text) => {
+          const cell = document.createElement("th");
+          cell.textContent = text;
+          head.append(cell);
+        });
+        summary.append(head);
+        payload.summary.populations.forEach((row) => {
+          const tr = document.createElement("tr");
+          [row.name, row.received, row.not_run, row.tested, row.flagged, row.rate].forEach((value) => {
+            const cell = document.createElement("td");
+            cell.textContent = value === null || value === undefined ? "" : String(value);
+            tr.append(cell);
+          });
+          summary.append(tr);
+        });
+        const flags = document.querySelector("#flag-table");
+        flags.replaceChildren();
+        const flagHead = document.createElement("tr");
+        ["File", "Sheet", "Row", "Test", "Item", "Location", "Detail"].forEach((text) => {
+          const cell = document.createElement("th");
+          cell.textContent = text;
+          flagHead.append(cell);
+        });
+        flags.append(flagHead);
+        payload.summary.flags.forEach((flag) => {
+          const tr = document.createElement("tr");
+          [flag.file, flag.sheet, flag.row, flag.test, flag.item, flag.location, flag.detail].forEach((value) => {
+            const cell = document.createElement("td");
+            cell.textContent = value === null || value === undefined ? "" : String(value);
+            tr.append(cell);
+          });
+          flags.append(tr);
+        });
+        const others = document.querySelector("#other-table");
+        others.replaceChildren();
+        const otherHead = document.createElement("tr");
+        ["File", "Sheet", "Note"].forEach((text) => {
+          const cell = document.createElement("th");
+          cell.textContent = text;
+          otherHead.append(cell);
+        });
+        others.append(otherHead);
+        payload.summary.other_sheets.forEach((row) => {
+          const tr = document.createElement("tr");
+          [row.file, row.sheet, row.note].forEach((value) => {
+            const cell = document.createElement("td");
+            cell.textContent = value || "";
+            tr.append(cell);
+          });
+          others.append(tr);
+        });
+        document.querySelector("#result").hidden = false;
+        setStatus("Audit finished. " + payload.summary.flag_count + " flags.");
+      } catch (error) {
+        setStatus("");
+        setError(error.message);
+      }
+    });
+  </script>
+</body>
+</html>
